@@ -194,7 +194,7 @@
   <section id="screen-rating" class="screen">
     <div class="card">
       <h2>Таблица рейтингов</h2>
-      <p class="hint">Для каждого участника хранится лучший результат. Рейтинг сохраняется в этом браузере и остаётся после перезапуска страницы.</p>
+      <p class="hint">Для каждого участника хранится лучший результат. Рейтинг хранится на сервере, его копия — в этом браузере на случай, если сервер недоступен.</p>
       <div class="tablewrap">
         <table class="rates" id="rating-table">
           <thead><tr><th>Место</th><th>Имя</th><th>Правильно</th><th>%</th><th>Дата</th></tr></thead>
@@ -213,35 +213,9 @@
 <script>
 'use strict';
 const RATING_KEY = 'qa_ratings_v1';
-
-// Хранилище рейтинга: сначала localStorage, если он недоступен (заблокирован настройками,
-// приватный режим и т.п.) — cookie со сроком хранения год, в крайнем случае память страницы.
-const storage = (() => {
-  try {
-    localStorage.setItem('qa_probe', '1');
-    localStorage.removeItem('qa_probe');
-    return {
-      get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
-      set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }
-    };
-  } catch (e) {}
-  try {
-    document.cookie = 'qa_probe=1; max-age=60; path=/; SameSite=Lax';
-    if (document.cookie.indexOf('qa_probe=1') !== -1) {
-      document.cookie = 'qa_probe=; max-age=0; path=/';
-      return {
-        get: k => {
-          const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]*)'));
-          return m ? decodeURIComponent(m[1]) : null;
-        },
-        set: (k, v) => {
-          document.cookie = k + '=' + encodeURIComponent(v) + '; max-age=31536000; path=/; SameSite=Lax';
-        }
-      };
-    }
-  } catch (e) {}
-  return { get: () => null, set: () => {} };
-})();
+// Серверное хранилище рейтинга: 'ratings.php' — вариант с PHP-хостингом,
+// '/api/ratings' — вариант с server.js (Node.js), '' — хранить только в браузере.
+const API_URL = 'ratings.php';
 const LETTERS = ['а', 'б', 'в'];
 let ALL = [];
 const state = { name: '', total: 0, idx: 0, questions: [], answers: [] };
@@ -411,26 +385,67 @@ function finishTest() {
 function answeredCount() { return state.answers.filter(a => a !== null).length; }
 
 // --- Рейтинг ---
+let ratingsCache = null; // null = ещё не загружено
+
+function bestResult(a, b) { // true, если результат a лучше b
+  return !b || a.pct > b.pct || (a.pct === b.pct && a.correct > b.correct);
+}
+
+function readLocalRatings() {
+  try {
+    const d = JSON.parse(localStorage.getItem(RATING_KEY) || '{}');
+    if (d && typeof d === 'object' && !Array.isArray(d)) return d;
+  } catch (e) {}
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)qa_ratings=([^;]*)/);
+    if (m) {
+      const d = JSON.parse(decodeURIComponent(m[1]));
+      if (d && typeof d === 'object' && !Array.isArray(d)) return d;
+    }
+  } catch (e) {}
+  return {};
+}
+
+function writeLocalRatings(data) {
+  try { localStorage.setItem(RATING_KEY, JSON.stringify(data)); return; } catch (e) {}
+  try { document.cookie = 'qa_ratings=' + encodeURIComponent(JSON.stringify(data)) + '; path=/; max-age=31536000'; } catch (e2) {}
+}
+
+async function loadRatings() {
+  if (API_URL) {
+    try {
+      const resp = await fetch(API_URL, { cache: 'no-store' });
+      if (resp.ok) {
+        const d = await resp.json();
+        if (d && typeof d === 'object' && !Array.isArray(d)) {
+          ratingsCache = d;
+          writeLocalRatings(d);
+          return ratingsCache;
+        }
+      }
+    } catch (e) { /* сервер недоступен — работаем с локальной копией */ }
+  }
+  ratingsCache = readLocalRatings();
+  return ratingsCache;
+}
+
 function saveResult(name, correct, total) {
-  let data = {};
-  try { data = JSON.parse(storage.get(RATING_KEY) || '{}') || {}; } catch (e) { data = {}; }
-  const cur = {
-    name: name, correct: correct, total: total,
-    pct: Math.round(correct / total * 100),
-    date: new Date().toISOString()
-  };
-  // для каждого участника остаётся лучший результат: сравниваем по проценту,
-  // при равном проценте — по числу правильных ответов
-  const prev = data[name.toLowerCase()];
-  if (!prev || cur.pct > prev.pct || (cur.pct === prev.pct && cur.correct > prev.correct)) {
-    data[name.toLowerCase()] = cur;
-    storage.set(RATING_KEY, JSON.stringify(data));
+  const entry = { name: name, correct: correct, total: total,
+    pct: Math.round(correct / total * 100), date: new Date().toISOString() };
+  const data = (ratingsCache && typeof ratingsCache === 'object') ? ratingsCache : readLocalRatings();
+  const key = name.toLowerCase();
+  if (bestResult(entry, data[key])) data[key] = entry;
+  ratingsCache = data;
+  writeLocalRatings(data);
+  if (API_URL) {
+    fetch(API_URL, { method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(entry) }).catch(() => {});
   }
 }
 
 function renderRating() {
-  let data = {};
-  try { data = JSON.parse(storage.get(RATING_KEY) || '{}') || {}; } catch (e) { data = {}; }
+  const data = (ratingsCache && typeof ratingsCache === 'object') ? ratingsCache : {};
   const list = Object.values(data);
   list.sort((a, b) => b.pct - a.pct || b.correct - a.correct || (a.date < b.date ? -1 : 1));
   const tbody = $('rating-body');
@@ -450,13 +465,13 @@ function renderRating() {
 
 // --- Навигация по кнопкам ---
 $('btn-start').addEventListener('click', startTest);
-$('btn-to-rating').addEventListener('click', () => { renderRating(); showScreen('screen-rating'); });
+$('btn-to-rating').addEventListener('click', () => { loadRatings().then(renderRating); showScreen('screen-rating'); });
 $('btn-next').addEventListener('click', goNext);
 $('btn-prev').addEventListener('click', goPrev);
 $('btn-skip').addEventListener('click', skipQuestion);
 $('btn-finish').addEventListener('click', finishTest);
 $('btn-home').addEventListener('click', () => showScreen('screen-start'));
-$('btn-result-rating').addEventListener('click', () => { renderRating(); showScreen('screen-rating'); });
+$('btn-result-rating').addEventListener('click', () => { loadRatings().then(renderRating); showScreen('screen-rating'); });
 $('btn-rating-home').addEventListener('click', () => showScreen('screen-start'));
 $('player-name').addEventListener('input', () => { $('name-error').textContent = ''; });
 $('qcount').addEventListener('change', e => {
@@ -472,6 +487,7 @@ const io = new IntersectionObserver(es => es.forEach(e => {
 document.querySelectorAll('.card').forEach(c => { c.classList.add('reveal'); io.observe(c); });
 
 loadQuestions();
+loadRatings();
 </script>
 </body>
 </html>
