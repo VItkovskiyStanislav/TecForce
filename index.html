@@ -108,25 +108,6 @@
   .skipped-tag { color: var(--ink-soft); font-size: 13px; font-style: italic; }
   .reveal { opacity: 0; transform: translateY(10px); transition: opacity .5s, transform .5s; }
   .reveal.visible { opacity: 1; transform: none; }
-  .review { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 18px; }
-  .review h3 { margin: 0 0 4px; font-size: 19px; color: var(--green); }
-  .review .rhint { color: var(--ink-soft); font-size: 14px; margin: 0 0 12px; }
-  .review-item {
-    border: 1px solid var(--line); border-left: 4px solid var(--wrong);
-    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px;
-    font-size: 15px; background: #fbfaf6;
-  }
-  .review-item.skipped { border-left-color: var(--khaki); }
-  .review-item .rq { font-weight: 700; margin: 6px 0; }
-  .review-item .rr { margin: 3px 0; }
-  .review-item .rr.right b { color: var(--ok); }
-  .review-item .tag {
-    display: inline-block; font-size: 12px; font-weight: 700;
-    padding: 2px 9px; border-radius: 10px;
-  }
-  .review-item .tag.wrong { background: #f3ddd8; color: var(--wrong); }
-  .review-item .tag.skip { background: #efe7d2; color: #7a6a3a; }
-  .review-ok { color: var(--ok); font-weight: 700; padding: 10px 0; }
   @media (prefers-reduced-motion: reduce) {
     .reveal { opacity: 1; transform: none; transition: none; }
     .btn, .opt { transition: none; }
@@ -202,12 +183,6 @@
       <p class="hint" id="result-name"></p>
       <div class="score-big" id="result-score"></div>
       <ul class="breakdown" id="result-breakdown"></ul>
-      <div class="review" id="review-block" hidden>
-        <h3>Разбор ошибок</h3>
-        <p class="rhint">Ниже — вопросы, на которые дан неверный ответ или ответ не дан вовсе.</p>
-        <div id="review-list"></div>
-        <p class="review-ok" id="review-ok" hidden>Ошибок нет — все ответы верные. Отличный результат!</p>
-      </div>
       <div class="btn-row">
         <button class="btn btn-primary" id="btn-home" type="button">Вернуться на главную</button>
         <button class="btn btn-ghost" id="btn-result-rating" type="button">Таблица рейтингов</button>
@@ -219,7 +194,7 @@
   <section id="screen-rating" class="screen">
     <div class="card">
       <h2>Таблица рейтингов</h2>
-      <p class="hint">Для каждого участника хранится последний результат. Рейтинг сохраняется в этом браузере.</p>
+      <p class="hint">Для каждого участника хранится лучший результат. Рейтинг сохраняется в этом браузере и остаётся после перезапуска страницы.</p>
       <div class="tablewrap">
         <table class="rates" id="rating-table">
           <thead><tr><th>Место</th><th>Имя</th><th>Правильно</th><th>%</th><th>Дата</th></tr></thead>
@@ -238,6 +213,35 @@
 <script>
 'use strict';
 const RATING_KEY = 'qa_ratings_v1';
+
+// Хранилище рейтинга: сначала localStorage, если он недоступен (заблокирован настройками,
+// приватный режим и т.п.) — cookie со сроком хранения год, в крайнем случае память страницы.
+const storage = (() => {
+  try {
+    localStorage.setItem('qa_probe', '1');
+    localStorage.removeItem('qa_probe');
+    return {
+      get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+      set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }
+    };
+  } catch (e) {}
+  try {
+    document.cookie = 'qa_probe=1; max-age=60; path=/; SameSite=Lax';
+    if (document.cookie.indexOf('qa_probe=1') !== -1) {
+      document.cookie = 'qa_probe=; max-age=0; path=/';
+      return {
+        get: k => {
+          const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]*)'));
+          return m ? decodeURIComponent(m[1]) : null;
+        },
+        set: (k, v) => {
+          document.cookie = k + '=' + encodeURIComponent(v) + '; max-age=31536000; path=/; SameSite=Lax';
+        }
+      };
+    }
+  } catch (e) {}
+  return { get: () => null, set: () => {} };
+})();
 const LETTERS = ['а', 'б', 'в'];
 let ALL = [];
 const state = { name: '', total: 0, idx: 0, questions: [], answers: [] };
@@ -266,11 +270,8 @@ function parseCSV(text) {
 }
 
 function setQuestions(list) {
-  // Убираем префикс "а) "/"б) "/"в) " из вариантов CSV или встроенной базы,
-  // чтобы приложение добавляло букву только один раз (на экране и в разборе).
-  const OPT_PREFIX = /^[а-яёa-z]\)\s*/i;
   ALL = list
-    .map(r => ({ text: r.text || r.t, opts: (r.opts || r.o).map(o => String(o).replace(OPT_PREFIX, '')), correct: r.correct || r.c }))
+    .map(r => ({ text: r.text || r.t, opts: r.opts || r.o, correct: r.correct || r.c }))
     .filter(r => r.text && r.opts.length === 3 && r.opts[0] && r.opts[1] && r.opts[2] && ['а', 'б', 'в'].includes(r.correct));
   $('load-error').textContent = ALL.length ? '' :
     'Вопросы не загрузились — проверьте файл questions.csv в репозитории.';
@@ -405,48 +406,6 @@ function finishTest() {
     li.append(document.createTextNode(k + ': '), b);
     ul.appendChild(li);
   });
-
-  // --- Разбор ошибок ---
-  const items = [];
-  state.questions.forEach((q, i) => {
-    const a = state.answers[i];
-    if (a !== null && LETTERS[a] === q.correct) return;
-    items.push({
-      num: i + 1, q: q.text,
-      user: a === null ? null : LETTERS[a] + ') ' + q.opts[a].replace(/^[абв]\)\s*/, ''),
-      right: q.correct + ') ' + q.opts[LETTERS.indexOf(q.correct)].replace(/^[абв]\)\s*/, ''),
-      skipped: a === null
-    });
-  });
-  const list = $('review-list');
-  list.innerHTML = '';
-  if (!items.length) {
-    $('review-ok').hidden = false;
-  } else {
-    $('review-ok').hidden = true;
-    items.forEach(it => {
-      const div = document.createElement('div');
-      div.className = 'review-item' + (it.skipped ? ' skipped' : '');
-      const tag = document.createElement('span');
-      tag.className = 'tag ' + (it.skipped ? 'skip' : 'wrong');
-      tag.textContent = it.skipped ? 'Без ответа' : 'Ошибка';
-      const qd = document.createElement('div');
-      qd.className = 'rq';
-      qd.textContent = 'Вопрос ' + it.num + '. ' + it.q;
-      const ur = document.createElement('div');
-      ur.className = 'rr';
-      ur.textContent = 'Ваш ответ: ' + (it.skipped ? 'не отвечен' : it.user);
-      const cr = document.createElement('div');
-      cr.className = 'rr right';
-      cr.textContent = 'Правильный ответ: ';
-      const cb = document.createElement('b');
-      cb.textContent = it.right;
-      cr.appendChild(cb);
-      div.append(tag, qd, ur, cr);
-      list.appendChild(div);
-    });
-  }
-  $('review-block').hidden = false;
   showScreen('screen-result');
 }
 function answeredCount() { return state.answers.filter(a => a !== null).length; }
@@ -454,18 +413,24 @@ function answeredCount() { return state.answers.filter(a => a !== null).length; 
 // --- Рейтинг ---
 function saveResult(name, correct, total) {
   let data = {};
-  try { data = JSON.parse(localStorage.getItem(RATING_KEY) || '{}'); } catch (e) { data = {}; }
-  data[name.toLowerCase()] = {
+  try { data = JSON.parse(storage.get(RATING_KEY) || '{}') || {}; } catch (e) { data = {}; }
+  const cur = {
     name: name, correct: correct, total: total,
     pct: Math.round(correct / total * 100),
     date: new Date().toISOString()
   };
-  try { localStorage.setItem(RATING_KEY, JSON.stringify(data)); } catch (e) {}
+  // для каждого участника остаётся лучший результат: сравниваем по проценту,
+  // при равном проценте — по числу правильных ответов
+  const prev = data[name.toLowerCase()];
+  if (!prev || cur.pct > prev.pct || (cur.pct === prev.pct && cur.correct > prev.correct)) {
+    data[name.toLowerCase()] = cur;
+    storage.set(RATING_KEY, JSON.stringify(data));
+  }
 }
 
 function renderRating() {
   let data = {};
-  try { data = JSON.parse(localStorage.getItem(RATING_KEY) || '{}'); } catch (e) { data = {}; }
+  try { data = JSON.parse(storage.get(RATING_KEY) || '{}') || {}; } catch (e) { data = {}; }
   const list = Object.values(data);
   list.sort((a, b) => b.pct - a.pct || b.correct - a.correct || (a.date < b.date ? -1 : 1));
   const tbody = $('rating-body');
