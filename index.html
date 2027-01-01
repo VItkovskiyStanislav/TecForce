@@ -289,7 +289,7 @@
   <section id="screen-rating" class="screen">
     <div class="card">
       <h2>Таблица рейтингов</h2>
-      <p class="hint">Для каждого участника хранится лучший результат. Рейтинг хранится на сервере, его копия — в этом браузере на случай, если сервер недоступен.</p>
+      <p class="hint">Для каждого участника хранится лучший результат. Общий для всех рейтинг работает, если настроено облачное хранилище (FIREBASE_URL) или собственный сервер (API_URL); без них рейтинг хранится в этом браузере.</p>
       <div class="tablewrap">
         <table class="rates" id="rating-table">
           <thead><tr><th>Место</th><th>Имя</th><th>Правильно</th><th>%</th><th>Дата</th></tr></thead>
@@ -326,11 +326,24 @@
 
 // Ключ, под которым рейтинг хранится в localStorage браузера.
 const RATING_KEY = 'qa_ratings_v1';
-// Серверное хранилище рейтинга:
-//   'ratings.php'  — вариант с PHP-хостингом (файл ratings.php рядом со страницей);
-//   '/api/ratings' — вариант с server.js (Node.js);
-//   ''             — без сервера: рейтинг живёт только в этом браузере.
-const API_URL = 'ratings.php';
+// Хранилище рейтинга — выберите ОДИН из вариантов:
+//
+//   FIREBASE_URL — общее облачное хранилище Firebase Realtime Database.
+//     ЕДИНСТВЕННЫЙ вариант с общим рейтингом для GitHub Pages: Pages отдаёт
+//     только статические файлы и НЕ исполняет ratings.php / server.js,
+//     поэтому на GitHub Pages вариант API_URL работать не будет.
+//     Как получить URL — см. README, раздел «Общий рейтинг на GitHub Pages».
+//     Пример: 'https://my-quiz-12345-default-rtdb.firebaseio.com'
+//
+//   API_URL — собственный сервер (НЕ для GitHub Pages):
+//     'ratings.php'  — PHP-хостинг (файл ratings.php рядом со страницей);
+//     '/api/ratings' — Node.js (server.js);
+//     ''             — без собственного сервера.
+//
+// Если оставить оба пустыми — рейтинг живёт только в браузере пользователя
+// (localStorage с запасным вариантом в cookie).
+const FIREBASE_URL = '';
+const API_URL = '';
 // Буквы вариантов: индекс в этом массиве = номер варианта (0 -> «а», 1 -> «б», 2 -> «в»).
 const LETTERS = ['а', 'б', 'в'];
 
@@ -652,22 +665,46 @@ function writeLocalRatings(data) {
 // 2) если сервера нет или он недоступен — берём локальную копию.
 // Возвращает объект рейтинга (используется через .then(renderRating)).
 async function loadRatings() {
-  if (API_URL) {
-    try {
-      const resp = await fetch(API_URL, { cache: 'no-store' });
+  const local = readLocalRatings(); // локальная копия — стартовая точка
+  try {
+    // --- Вариант 1: Firebase Realtime Database (REST, работает на GitHub Pages) ---
+    if (FIREBASE_URL) {
+      const resp = await fetch(FIREBASE_URL.replace(/\/+$/, '') + '/ratings.json', { cache: 'no-store' });
       if (resp.ok) {
         const d = await resp.json();
         if (d && typeof d === 'object' && !Array.isArray(d)) {
-          ratingsCache = d;
-          writeLocalRatings(d);
+          // Сервер — источник истины: его записи перезаписывают одноимённые
+          // локальные, а локальные записи, которых на сервере ещё нет
+          // (например, попытки офлайн), сохраняются.
+          ratingsCache = Object.assign({}, local, d);
+          writeLocalRatings(ratingsCache);
           return ratingsCache;
         }
       }
-    } catch (e) { /* сервер недоступен — работаем с локальной копией */ }
-  }
-  ratingsCache = readLocalRatings();
+    }
+    // --- Вариант 2: собственный сервер (PHP/Node, НЕ для GitHub Pages) ---
+    if (API_URL) {
+      const resp = await fetch(API_URL, { cache: 'no-store' });
+      // Принимаем ответ только если он действительно JSON: на GitHub Pages
+      // серверный файл не исполняется, и браузер получил бы сырой текст файла.
+      if (resp.ok && (resp.headers.get('content-type') || '').includes('json')) {
+        const d = await resp.json();
+        if (d && typeof d === 'object' && !Array.isArray(d)) {
+          ratingsCache = Object.assign({}, local, d);
+          writeLocalRatings(ratingsCache);
+          return ratingsCache;
+        }
+      }
+    }
+  } catch (e) { /* сервер недоступен — работаем с локальной копией */ }
+  ratingsCache = local;
   return ratingsCache;
 }
+
+// fbKey(name) — превращает имя в безопасный ключ для Firebase:
+// имена-синонимы «Иван» и «иван» дают один ключ, а символы, запрещённые
+// в ключах Firebase (. # $ [ ]), заменяются на подчёркивание.
+function fbKey(name) { return name.toLowerCase().replace(/[.#$\[\]]/g, '_'); }
 
 // saveResult(name, correct, total) — сохраняет результат попытки.
 // Сначала сравнивает с текущим рейтингом и оставляет ЛУЧШИЙ результат,
@@ -682,7 +719,28 @@ function saveResult(name, correct, total) {
   if (bestResult(entry, data[key])) data[key] = entry;
   ratingsCache = data;
   writeLocalRatings(data); // страховка: копия всегда актуальна
-  if (API_URL) {
+  if (FIREBASE_URL) {
+    // Firebase: правило «лучший» применяем сами — читаем текущую запись
+    // участника и PATCH-им её, только если новая попытка лучше.
+    // PATCH меняет ровно один ключ и не затирает записи других участников.
+    (async () => {
+      try {
+        const base = FIREBASE_URL.replace(/\/+$/, '');
+        let cur = null;
+        try {
+          const r = await fetch(base + '/ratings/' + fbKey(name) + '.json', { cache: 'no-store' });
+          if (r.ok) cur = await r.json();
+        } catch (e) {}
+        if (!cur || bestResult(entry, cur)) {
+          await fetch(base + '/ratings.json', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({ [fbKey(name)]: entry })
+          });
+        }
+      } catch (e) { /* сеть недоступна — остаётся локальная копия */ }
+    })();
+  } else if (API_URL) {
     fetch(API_URL, { method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(entry) }).catch(() => {}); // сбой сети не ломает тест
